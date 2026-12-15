@@ -1,148 +1,128 @@
-"""Fast Nonogram solver for make.fun's Nonogram Blitz.
+"""Nonogram Blitz solver: bitmask-automaton line logic to a fixed point.
 
 Reads the single .in file in /input (or $MAKEFUN_INPUT_DIR), writes the
-solved grid to /output/<id>.out (or $MAKEFUN_OUTPUT_DIR).
-
-Algorithm: line logic to a fixed point. Each row/column is solved exactly
-given its clue and the cells already known, using a bitmask automaton DP:
-states are (run index, length of current run so far) laid out so that both
-the filled and the empty transition are a stay or a +1 shift of a state
-bitmask. Forward and backward reachable-state masks per cell position give,
-for every cell, whether some consistent placement fills it / leaves it
-empty; cells possible only one way are forced. A dirty-line queue revisits
-only lines touched by newly forced cells.
+grid to /output/<id>.out (or $MAKEFUN_OUTPUT_DIR). States are (run index,
+current run length); filled/empty transitions are a stay or +1 shift of a
+state mask. Forward states are stacked, forced cells are detected during
+the backward pass, and a dirty-line queue (initially slack-ordered)
+revisits only lines touched by newly forced cells.
 """
 
 import os
+
+BITS = tuple(1 << i for i in range(64))
+TRANS = str.maketrans("01", ".#")
 
 
 def solve(data):
     lines = data.split(b"\n")
     n = int(lines[0])
-    clues = []
-    for i in range(1, 2 * n + 1):
-        line = lines[i] if i < len(lines) else b""
-        clues.append(tuple(map(int, line.split())) if line.strip() else ())
-
-    # Per-line automaton masks, cached by clue (rows and columns share).
+    # Automaton masks per line, cached by raw clue line. Only adv (run-end)
+    # positions need a loop: stay = (adv << 1) | 1; fill is every state bit
+    # except adv positions and the final accept-only state.
     cache = {}
     line_data = []
-    for clue in clues:
-        d = cache.get(clue)
+    slacks = []
+    for i in range(1, 2 * n + 1):
+        raw = lines[i] if i < len(lines) else b""
+        d = cache.get(raw)
         if d is None:
-            # State layout: for each run i: A_i=(i,0), (i,1), ..., (i,len_i);
-            # then A_k. Filled: A_i/(i,t<len) -> next state (+1).
-            # Empty: A_i/A_k stay, (i,len_i) -> A_{i+1} (+1).
-            fill_mask = 0   # states that may take a filled cell
-            stay_mask = 0   # states that stay on an empty cell
-            adv_mask = 0    # states that advance (+1) on an empty cell
+            clue = tuple(map(int, raw.split())) if raw.strip() else ()
+            adv = 0
             s = 0
             for length in clue:
-                stay_mask |= 1 << s
-                fill_mask |= ((1 << length) - 1) << s
                 s += length
-                adv_mask |= 1 << s
+                adv |= 1 << s
                 s += 1
-            stay_mask |= 1 << s  # A_k
-            accept = (1 << s) | (adv_mask & (1 << (s - 1)) if clue else 0)
-            d = (fill_mask, stay_mask, adv_mask, accept, fill_mask | adv_mask)
-            cache[clue] = d
+            stay = (adv << 1) | 1
+            fill = ((1 << (s + 1)) - 1) ^ adv ^ (1 << s)
+            accept = (1 << s) | ((1 << (s - 1)) if clue else 0)
+            fill_adv = fill | adv
+            slack = n - s + 1 if clue else 0
+            d = (fill, stay, adv, accept, fill_adv,
+                 fill << 1, adv << 1, fill_adv << 1, slack)
+            cache[raw] = d
         line_data.append(d)
+        slacks.append(d[8])
 
     full = (1 << n) - 1
-    # Known-filled / known-empty masks per row and per column.
-    rf = [0] * n
-    re = [0] * n
-    cf = [0] * n
+    rf = [0] * n  # known-filled / known-empty masks per row ...
+    re_ = [0] * n
+    cf = [0] * n  # ... and per column
     ce = [0] * n
-
-    # Dirty queue of line ids: 0..n-1 rows, n..2n-1 columns.
-    queue = list(range(2 * n))
+    bits_fwd = BITS[:n - 1] if n > 1 else ()
+    bits_bwd = BITS[n - 1::-1] if n else ()
+    last_bit = bits_bwd[-1] if bits_bwd else 0
+    queue = sorted(range(2 * n), key=slacks.__getitem__)
     inqueue = bytearray(b"\x01") * (2 * n)
     head = 0
-    fwd = [0] * (n + 1)
-    bwd = [0] * (n + 1)
+    fwd = []
 
     while head < len(queue):
         lid = queue[head]
         head += 1
         inqueue[lid] = 0
-        fill_mask, stay_mask, adv_mask, accept, fill_adv = line_data[lid]
+        fill, stay, adv, accept, fill_adv, fill_nx, adv_nx, fadv_nx, _ = \
+            line_data[lid]
         if lid < n:
-            known_f = rf[lid]
-            known_e = re[lid]
+            known_f, known_e = rf[lid], re_[lid]
         else:
-            known_f = cf[lid - n]
-            known_e = ce[lid - n]
-        if known_f | known_e == full:
+            known_f, known_e = cf[lid - n], ce[lid - n]
+        known = known_f | known_e
+        if known == full:
             continue
 
-        # Forward reachable states.
+        # Forward reachable states before each cell.
         state = 1
-        fwd[0] = 1
-        kf = known_f
-        ke = known_e
-        for pos in range(n):
-            bit = 1 << pos
-            if kf & bit:
-                state = (state & fill_mask) << 1
-            elif ke & bit:
-                state = (state & stay_mask) | ((state & adv_mask) << 1)
+        fwd.append(1)
+        for bit in bits_fwd:
+            if known & bit:
+                if known_f & bit:
+                    state = (state << 1) & fill_nx
+                else:
+                    state = (state & stay) | ((state << 1) & adv_nx)
             else:
-                state = ((state & fill_adv) << 1) | (state & stay_mask)
-            fwd[pos + 1] = state
-        # Backward reachable states.
-        state = accept
-        bwd[n] = accept
-        for pos in range(n - 1, -1, -1):
-            bit = 1 << pos
-            nxt = state
-            if kf & bit:
-                state = (nxt >> 1) & fill_mask
-            elif ke & bit:
-                state = (nxt & stay_mask) | ((nxt >> 1) & adv_mask)
+                state = ((state << 1) & fadv_nx) | (state & stay)
+            fwd.append(state)
+
+        # Backward pass, forced-cell detection merged in.
+        new_f = new_e = 0
+        dst = accept
+        unknown = full & ~known
+        for bit in bits_bwd:
+            src = fwd.pop()
+            if unknown & bit:
+                if (src << 1) & dst & fill_nx:
+                    if not (((src & stay) | ((src << 1) & adv_nx)) & dst):
+                        new_f |= bit
+                elif ((src & stay) | ((src << 1) & adv_nx)) & dst:
+                    new_e |= bit
+            if bit == last_bit:
+                break
+            if known & bit:
+                if known_f & bit:
+                    dst = (dst >> 1) & fill
+                else:
+                    dst = (dst & stay) | ((dst >> 1) & adv)
             else:
-                state = ((nxt >> 1) & fill_adv) | (nxt & stay_mask)
-            bwd[pos] = state
-
-        # Forced cells: possible only filled, or only empty.
-        new_f = 0
-        new_e = 0
-        unknown = full & ~(known_f | known_e)
-        while unknown:
-            bit = unknown & -unknown
-            unknown ^= bit
-            pos = bit.bit_length() - 1
-            src = fwd[pos]
-            dst = bwd[pos + 1]
-            can_fill = ((src & fill_mask) << 1) & dst
-            can_empty = ((src & stay_mask) | ((src & adv_mask) << 1)) & dst
-            if can_fill:
-                if not can_empty:
-                    new_f |= bit
-            elif can_empty:
-                new_e |= bit
-
+                dst = ((dst >> 1) & fill_adv) | (dst & stay)
         if not (new_f | new_e):
             continue
+
+        both = new_f | new_e
         if lid < n:
             rf[lid] = known_f | new_f
-            re[lid] = known_e | new_e
-            m = new_f
+            re_[lid] = known_e | new_e
+            row_bit = 1 << lid
+            m = both
             while m:
                 bit = m & -m
                 m ^= bit
                 c = bit.bit_length() - 1
-                cf[c] |= 1 << lid
-                if not inqueue[n + c]:
-                    inqueue[n + c] = 1
-                    queue.append(n + c)
-            m = new_e
-            while m:
-                bit = m & -m
-                m ^= bit
-                c = bit.bit_length() - 1
-                ce[c] |= 1 << lid
+                if new_f & bit:
+                    cf[c] |= row_bit
+                else:
+                    ce[c] |= row_bit
                 if not inqueue[n + c]:
                     inqueue[n + c] = 1
                     queue.append(n + c)
@@ -150,37 +130,23 @@ def solve(data):
             c = lid - n
             cf[c] = known_f | new_f
             ce[c] = known_e | new_e
-            m = new_f
+            col_bit = 1 << c
+            m = both
             while m:
                 bit = m & -m
                 m ^= bit
                 r = bit.bit_length() - 1
-                rf[r] |= 1 << c
-                if not inqueue[r]:
-                    inqueue[r] = 1
-                    queue.append(r)
-            m = new_e
-            while m:
-                bit = m & -m
-                m ^= bit
-                r = bit.bit_length() - 1
-                re[r] |= 1 << c
+                if new_f & bit:
+                    rf[r] |= col_bit
+                else:
+                    re_[r] |= col_bit
                 if not inqueue[r]:
                     inqueue[r] = 1
                     queue.append(r)
 
-    # Render rows: '#' filled, '.' otherwise (line logic fixes every cell
-    # on the graded puzzles).
-    out = []
-    for r in range(n):
-        row = bytearray(b"." * n)
-        m = rf[r]
-        while m:
-            bit = m & -m
-            m ^= bit
-            row[bit.bit_length() - 1] = 35  # '#'
-        out.append(bytes(row))
-    return b"\n".join(out) + b"\n"
+    spec = "0%db" % n
+    return ("\n".join(format(rf[r], spec)[::-1].translate(TRANS)
+                      for r in range(n)) + "\n").encode()
 
 
 def main():
