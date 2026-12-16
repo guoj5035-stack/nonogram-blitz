@@ -14,6 +14,12 @@ BITS = tuple(1 << i for i in range(64))
 TRANS = str.maketrans("01", ".#")
 
 
+def _bits(n):
+    # Precomputed table covers the common sizes; larger grids (n > 64)
+    # build an exact-length table instead of silently truncating slices.
+    return BITS if n <= 64 else tuple(1 << i for i in range(n))
+
+
 def solve(data):
     lines = data.split(b"\n")
     n = int(lines[0])
@@ -50,8 +56,9 @@ def solve(data):
     re_ = [0] * n
     cf = [0] * n  # ... and per column
     ce = [0] * n
-    bits_fwd = BITS[:n - 1] if n > 1 else ()
-    bits_bwd = BITS[n - 1::-1] if n else ()
+    bits = _bits(n)
+    bits_fwd = bits[:n - 1] if n > 1 else ()
+    bits_bwd = bits[n - 1::-1] if n else ()
     last_bit = bits_bwd[-1] if bits_bwd else 0
     queue = sorted(range(2 * n), key=slacks.__getitem__)
     inqueue = bytearray(b"\x01") * (2 * n)
